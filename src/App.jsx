@@ -1,5 +1,5 @@
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, useRef } from "react";
 import {
   Store, LayoutDashboard, Receipt, Users, Package,
   Handshake, BarChart3, Settings, CircleHelp, Mic,
@@ -44,9 +44,15 @@ function App() {
   const [inventory, setInventory] = useState(initialInventory);
   const [modal, setModal] = useState(null);
   const [draft, setDraft] = useState(null);
+  const [savedTransaction, setSavedTransaction] = useState(null);
   const [listening, setListening] = useState(false);
   const [voiceStage, setVoiceStage] = useState("idle");
   const [transcript, setTranscript] = useState("");
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+
+  const [clarificationQuestion, setClarificationQuestion] = useState("");
+  const [apiError, setApiError] = useState("");
   const [conversations, setConversations] = useState([
     {
       id: 1,
@@ -149,36 +155,134 @@ function App() {
     setModal(null);
   };
 
-  const handleVoiceClick = () => {
+  const handleVoiceClick = async () => {
+    // Clicking the mic again stops the current recording.
+    if (voiceStage === "listening") {
+      mediaRecorderRef.current?.stop();
+      return;
+    }
+
     if (voiceStage !== "idle") return;
 
-    setListening(true);
-    setVoiceStage("listening");
-    setTranscript("");
-    setDraft(null);
+    try {
+      setApiError("");
+      setClarificationQuestion("");
 
-    setTimeout(() => {
-      setListening(false);
-      setVoiceStage("processing");
-    }, 1800);
+      setDraft(null);
 
-    setTimeout(() => {
-      setTranscript(
-        "Mamta ne 500 rupaye ki jeans udhaar li hai."
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        setListening(false);
+        setVoiceStage("processing");
+
+        stream.getTracks().forEach((track) => track.stop());
+
+        try {
+          const audioBlob = new Blob(audioChunksRef.current, {
+            type: recorder.mimeType || "audio/webm",
+          });
+
+          console.log("Audio MIME type:", recorder.mimeType);
+          console.log("Audio size:", audioBlob.size);
+          console.log("Audio chunks:", audioChunksRef.current.length);
+
+          const formData = new FormData();
+
+          formData.append("audio", audioBlob, "recording.webm");
+          formData.append("language", "en");
+
+          console.log("Audio file:", formData.get("audio"));
+          console.log("Audio file type:", formData.get("audio")?.type);
+          console.log("Audio file size:", formData.get("audio")?.size);
+          console.log("Language:", formData.get("language"));
+
+          const response = await fetch(
+            `${import.meta.env.VITE_API_BASE_URL}/api/voice/interpret`,
+            {
+              method: "POST",
+              body: formData,
+            }
+          );
+
+          const responseText = await response.text();
+          console.log("REACT API RAW RESPONSE:", responseText);
+
+          let result;
+          try {
+            result = JSON.parse(responseText);
+          } catch {
+            throw new Error(
+              `API returned non-JSON response (HTTP ${response.status}): ${responseText || "empty response"
+              }`
+            );
+          }
+
+          if (!response.ok) {
+            throw new Error(result.detail || `Request failed: ${response.status}`);
+          }
+
+          setTranscript(result.transcript || "");
+
+          if (result.needs_clarification) {
+            setClarificationQuestion(
+              result.clarification_question || "Please repeat that."
+            );
+            setVoiceStage("clarifying");
+            return;
+          }
+
+          if (result.intent === "ADD_CREDIT") {
+            setDraft({
+              id: Date.now(),
+              customer: result.customer_name,
+              item: result.item_name,
+              amount: result.amount,
+              status: "Pending",
+              family: "Not assigned",
+              date: "Just now",
+            });
+            setVoiceStage("confirming");
+            return;
+          }
+
+          if (result.intent === "GET_BALANCE") {
+            setClarificationQuestion(
+              "Balance lookup is not connected yet."
+            );
+            setVoiceStage("clarifying");
+            return;
+          }
+
+          setClarificationQuestion("I couldn't identify that request.");
+          setVoiceStage("clarifying");
+        } catch (error) {
+          setApiError(error.message);
+          setVoiceStage("idle");
+        }
+      };
+
+      recorder.start();
+      setListening(true);
+      setVoiceStage("listening");
+    } catch (error) {
+      setApiError(
+        error.name === "NotAllowedError"
+          ? "Please allow microphone access in your browser."
+          : error.message
       );
-
-      setDraft({
-        id: Date.now(),
-        customer: "Mamta",
-        item: "Jeans",
-        amount: 500,
-        status: "Pending",
-        family: "Sharma",
-        date: "Just now",
-      });
-
-      setVoiceStage("confirming");
-    }, 3000);
+      setVoiceStage("idle");
+    }
   };
 
   const addInventoryItem = () => {
@@ -233,6 +337,7 @@ function App() {
       `${draft.customer} ka ₹${formatMoney(draft.amount)} baaki save kar diya.`;
 
     setTransactions((old) => [draft, ...old]);
+    setSavedTransaction(draft);
 
     setConversations((old) => [
       {
@@ -262,8 +367,6 @@ function App() {
       .toLowerCase()
       .includes(search.toLowerCase())
   );
-
-  const pageTitle = activePage;
 
   function StatusBadge({ status }) {
     return (
@@ -396,6 +499,34 @@ function App() {
                   </div>
                 )}
 
+                {voiceStage === "clarifying" && (
+                  <div className="voice-message">
+                    <h3>One more detail</h3>
+
+                    <p>
+                      <strong>You said:</strong>{" "}
+                      {transcript || "Transcript was not returned by the API."}
+                    </p>
+
+                    <p>{clarificationQuestion}</p>
+
+                    <button
+                      className="primary-button"
+                      onClick={() => {
+                        setTranscript("");
+                        setClarificationQuestion("");
+                        setVoiceStage("idle");
+                      }}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                )}
+
+
+
+
+
                 {voiceStage === "confirming" && draft && (
                   <>
                     <h3>Review your transaction</h3>
@@ -440,12 +571,17 @@ function App() {
                   <div className="voice-message success-message">
                     <CheckCircle2 size={28} />
                     <h3>Transaction saved successfully!</h3>
-                    <p>Mamta's ₹500 baaki has been recorded.</p>
+                    {savedTransaction ? (
+                      <p>{savedTransaction.customer}'s ₹{formatMoney(savedTransaction.amount)} baaki has been recorded.</p>
+                    ) : (
+                      <p>The baaki has been recorded.</p>
+                    )}
                   </div>
                 )}
 
               </section>
             )}
+            {apiError && <p role="alert">{apiError}</p>}
 
 
 
