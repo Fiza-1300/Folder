@@ -35,6 +35,27 @@ const initialInventory = [
   { name: "Denim Jacket", size: "XL", stock: 0 },
 ];
 
+const BACKEND_URL =
+  import.meta.env.VITE_BACKEND_URL || "http://127.0.0.1:5000";
+
+async function callBackend(path, options) {
+  const response = await fetch(`${BACKEND_URL}${path}`, options);
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(
+      typeof data.detail === "string" ? data.detail : "Request failed."
+    );
+  }
+  return data;
+}
+
+// Returns the chosen customer_id, or null if cancelled or invalid.
+function chooseCustomer(data) {
+  const list = data.candidates.map((c, i) => `${i + 1}. ${c.label}`).join("\n");
+  const answer = window.prompt(`${data.clarification_question}\n${list}\nType the number:`);
+  return data.candidates[Number(answer) - 1]?.customer_id ?? null;
+}
+
 const formatMoney = (amount) =>
   new Intl.NumberFormat("en-IN").format(amount);
 
@@ -50,6 +71,7 @@ function App() {
   const [transcript, setTranscript] = useState("");
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
+  const savingRef = useRef(false);
 
   const [clarificationQuestion, setClarificationQuestion] = useState("");
   const [apiError, setApiError] = useState("");
@@ -257,8 +279,21 @@ function App() {
           }
 
           if (result.intent === "GET_BALANCE") {
+            const name = encodeURIComponent(result.customer_name);
+            let data = await callBackend(`/balance?customer_name=${name}`);
+            if (data.reason === "DUPLICATE_NAME") {
+              const id = chooseCustomer(data);
+              if (id !== null) {
+                data = await callBackend(`/balance?customer_id=${id}`);
+              }
+            }
             setClarificationQuestion(
-              "Balance lookup is not connected yet."
+              data.success
+                ? `${data.customer_name} ka baaki: ₹${formatMoney(data.customer_balance_due)}` +
+                  (data.family_balance_due === null
+                    ? ""
+                    : ` (family: ₹${formatMoney(data.family_balance_due)})`)
+                : data.clarification_question
             );
             setVoiceStage("clarifying");
             return;
@@ -326,15 +361,54 @@ function App() {
   );
 
 
-  const saveTransaction = () => {
-    if (!draft) return;
+  const saveTransaction = async () => {
+    if (!draft || savingRef.current) return;
+    savingRef.current = true; // blocks double clicks
+    setApiError("");
+
+    const body = {
+      intent: "ADD_CREDIT",
+      customer_name: draft.customer,
+      item_name: draft.item,
+      amount: draft.amount,
+      payment_status: "PENDING",
+      request_id: `web-${draft.id}`,
+    };
+    const send = () =>
+      callBackend("/transactions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    let data;
+    try {
+      data = await send();
+      if (data.reason === "NEW_CUSTOMER") {
+        if (!window.confirm(data.clarification_question)) return;
+        body.create_customer = true;
+        data = await send();
+      } else if (data.reason === "DUPLICATE_NAME") {
+        const id = chooseCustomer(data);
+        if (id === null) return;
+        body.customer_id = id;
+        data = await send();
+      }
+      if (!data.success) throw new Error("Transaction was not saved.");
+    } catch (error) {
+      setApiError(`Not saved: ${error.message}`);
+      return;
+    } finally {
+      savingRef.current = false;
+    }
 
     const userMessage =
       transcript ||
       `${draft.customer} ne ${draft.amount} rupaye ki ${draft.item} udhaar li hai.`;
 
     const assistantMessage =
-      `${draft.customer} ka ₹${formatMoney(draft.amount)} baaki save kar diya.`;
+      `${data.customer_name} ka ₹${formatMoney(draft.amount)} save kar diya. ` +
+      `Total baaki: ₹${formatMoney(data.customer_balance_due)}.`;
 
     setTransactions((old) => [draft, ...old]);
     setSavedTransaction(draft);
